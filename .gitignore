@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+
+# Data & Large Files
+03_数据集/*
+!03_数据集/.gitkeep
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+*.onnx
+*.ply
+*.obj
+*.stl
+*.h5
+*.hdf5
+*.npz
+*.npy
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+~$*.doc
+~$*.docx
+.vscode/
+.idea/
