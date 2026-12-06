@@ -1,0 +1,76 @@
+# Ablation: single-photon lidar histograms only (no optical images)
+# CASE_NAME is replaced by --case
+general:
+  base_exp_dir: ./exp/CASE_NAME/spl
+  bbox_min: [-1.0, -1.0, -1.0]      # mesh extraction box in the normalised frame
+  bbox_max: [1.0, 1.0, 1.0]
+
+dataset:
+  data_dir: ./data/CASE_NAME
+  spl_dir: spl
+  downscale: 1                       # optical image downscale factor
+  store_on_gpu: true                 # keep optical images on GPU (set false if VRAM is small)
+  spl_signal_sample_ratio: 0.5       # fraction of SPL rays drawn from pixels that contain signal
+
+train:
+  use_optical: false
+  use_spl: true
+  spl_mode: histogram                # histogram | points | both
+  learning_rate: 5.0e-4
+  learning_rate_alpha: 0.05
+  end_iter: 200000
+  batch_size: 512                    # optical rays / iter
+  spl_batch_size: 256                # SPL rays / iter (each carries a whole histogram)
+  validate_resolution_level: 4
+  warm_up_end: 5000
+  anneal_end: 50000
+  background_rgb: [0.0, 0.0, 0.0]    # deep space
+  save_freq: 10000
+  val_freq: 2500
+  val_mesh_freq: 10000
+  report_freq: 100
+  loss_weights:
+    optical: 1.0
+    spl: 1.0
+    spl_points: 0.0
+    mask: 0.1
+    eikonal: 0.1
+
+spl:
+  range_falloff: false               # 1/r^2 within the object is negligible at orbital ranges
+  learn_background: true
+
+model:
+  sdf_network:
+    d_out: 257
+    d_in: 3
+    d_hidden: 256
+    n_layers: 8
+    skip_in: [4]
+    multires: 6
+    bias: 0.5
+    scale: 1.0
+    geometric_init: true
+    weight_norm: true
+  variance_network:
+    init_val: 0.3
+  rendering_network:
+    d_feature: 256
+    d_in: 9
+    d_out: 3
+    d_hidden: 256
+    n_layers: 4
+    weight_norm: true
+    multires_view: 4
+    squeeze_out: true
+    appearance_dim: 0                # >0 enables per-image appearance codes (varying sun / exposure)
+  reflectivity_network:
+    d_feature: 256
+    d_hidden: 128
+    n_layers: 2
+    multires: 0
+  neus_renderer:
+    n_samples: 64
+    n_importance: 64
+    up_sample_steps: 4
+    perturb: 1.0

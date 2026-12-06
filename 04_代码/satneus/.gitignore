@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+exp/
+data/*/
+!data/README.md
+*.aux
+*.bbl
+*.blg
+*.log
+*.out
+*.toc
+*.synctex.gz
+*.bcf
+*.run.xml

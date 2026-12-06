@@ -1,0 +1,12 @@
+# PyTorch: install separately to match your CUDA (see setup_wsl.sh), e.g.
+#   pip install torch --index-url https://download.pytorch.org/whl/cu128   (RTX 50 系列必须 cu128)
+numpy
+opencv-python
+trimesh
+scikit-image
+scipy
+pyyaml
+tqdm
+tensorboard
+# optional, much faster ray casting for simulating data from large meshes:
+# embreex

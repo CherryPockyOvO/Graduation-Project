@@ -1,0 +1,568 @@
+% !TEX program = xelatex
+% 毕设周报（实验报告）第1周  编译：在本文件夹下执行两次  xelatex weekly_report_01.tex
+\documentclass[UTF8,a4paper,zihao=-4]{ctexart}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{amsmath,amssymb,booktabs,multirow,makecell,threeparttable,pifont,graphicx,enumitem,float,array,longtable}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,calc}
+\usepackage[hidelinks]{hyperref}
+\newcommand{\cmark}{\ding{51}}
+\newcommand{\xmark}{\ding{55}}
+\newcommand{\todo}{$\square$}
+\graphicspath{{figures/}}
+\setlist{itemsep=2pt,topsep=4pt}
+\renewcommand{\arraystretch}{1.15}
+
+\title{\textbf{毕设周报暨实验报告}\\[4pt]\large 第 1 周（2026-11-30 至 2026-12-06）\\[2pt]\large 基于神经隐式曲面的光学–单光子雷达跨模态卫星三维重建}
+\author{张智文\quad 北京理工大学\ 信息与电子学院\ 电子信息工程\\指导教师：邓宸伟}
+\date{2026 年 12 月 6 日}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+本周以神经隐式曲面重建方法 NeuS 为基础，搭建了融合光学图像与单光子激光雷达数据的卫星三维重建工程 SatNeuS。光学与单光子两种数据共享同一个符号距离场（SDF）网络：光学分支渲染像素颜色，单光子分支渲染光子计数直方图，二者分别与观测数据比较后共同优化几何。在合成卫星数据上，构造了正常光照（场景 A）和强逆光（场景 B）两个场景，共完成 11 组实验。结果表明：正常光照下，采用损失调度、法向平滑并固定光子预算的融合方法，Chamfer 距离为 1.76\,cm，优于仅光学方法的 2.18\,cm；强逆光下，仅光学方法完全失效，而采用“掩码仅作正样本”的融合方法 Chamfer 距离为 3.37\,cm，比仅单光子方法（16.16\,cm）提高约 4.8 倍。此外，将该方法延长训练至 5 万步后，几何精度反而下降（Chamfer 由 3.61\,cm 增至 5.40\,cm），太阳能板逐渐变厚，说明方法对低反射率结构周围的空区约束不足。针对这一问题加入单光子空区（视线）约束后，强逆光场景的 Chamfer 进一步降至 2.07\,cm，精确率由 0.875 提高到 0.944，是本周的最好结果。
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+% ======================================================================
+\section{任务与目标}
+本课题的目标是对卫星（空间目标）进行三维重建，输出三角网格模型。可用的观测数据有两类：
+\begin{itemize}
+  \item \textbf{光学图像}：普通相机从不同角度拍摄的彩色图像，纹理和轮廓丰富，但依赖太阳照明，且本身不含深度信息；
+  \item \textbf{单光子激光雷达数据}：雷达主动发射激光脉冲，记录回波光子到达的时间，从而得到距离信息。它不依赖太阳照明，但每个像素只有少量光子、噪声大、分辨率低。
+\end{itemize}
+两类数据各有短板。本周工作以神经隐式曲面重建方法 NeuS\cite{neus} 为基础，要回答的问题是：能否在同一个神经网络中同时利用两类数据，使重建结果优于只用其中一类，尤其是在光学条件恶劣（如强逆光）时。
+
+% ======================================================================
+\section{关键概念速览}
+本节用通俗的语言解释报告中用到的概念。更完整的术语与参数表见附录 \ref{app:glossary}。
+
+\subsection{三维表示与重建}
+\begin{itemize}
+  \item \textbf{三维重建}：由多张二维观测（照片、雷达数据）反推物体的三维形状。观测数据本身并不直接给出三维形状，需要通过优化求解。
+  \item \textbf{符号距离场（SDF，Signed Distance Function）}：一种表示形状的方式。对空间中任意一点 $\mathbf{x}$，$f(\mathbf{x})$ 给出它到物体表面的距离，在物体外部取正值，内部取负值，表面上为 0。物体表面就是 $f(\mathbf{x})=0$ 的所有点构成的曲面（零等值面）。
+  \item \textbf{神经隐式表示}：用一个神经网络来表示 SDF，即网络输入坐标、输出距离。网络的参数就是形状的“存储方式”，可以表示任意复杂的光滑曲面，而不需要预先指定网格。
+  \item \textbf{多层感知机（MLP）}：由若干全连接层堆叠而成的最基本的神经网络，每层做一次线性变换再经过非线性激活函数。
+  \item \textbf{网格（mesh）与 Marching Cubes}：网格是由大量三角形拼成的表面，是最常用的三维模型格式（如 \texttt{.ply} 文件）。Marching Cubes 是一种经典算法：在规则的三维格点上查询 SDF 值，把 SDF 为 0 的位置连成三角面。
+\end{itemize}
+
+\subsection{相机与光线}
+\begin{itemize}
+  \item \textbf{相机内参与外参（位姿）}：内参描述相机本身（焦距、图像中心），外参描述相机在世界中的位置和朝向。二者合起来就能确定每个像素对应空间中的哪条光线。NeuS 要求位姿已知；真实数据中可用 COLMAP\cite{colmap} 或 VGGT\cite{vggt} 等方法事先估计。
+  \item \textbf{光线（ray）}：从相机中心出发、穿过某个像素的一条射线，可写为 $\mathbf{r}(t)=\mathbf{o}+t\,\mathbf{d}$，其中 $\mathbf{o}$ 是相机中心，$\mathbf{d}$ 是单位方向，$t$ 是沿光线的距离。
+  \item \textbf{体渲染（volume rendering）}：沿光线取一系列点，按每个点“挡住光线”的程度加权，把各点的颜色混合成像素颜色。它是可微的，因此可以用梯度下降优化网络。
+  \item \textbf{层次采样（重要性采样）}：先沿光线均匀取点，找到表面大致位置后，再在表面附近加密取点，以较少的点数获得较高的精度。
+\end{itemize}
+
+\subsection{单光子激光雷达}
+\begin{itemize}
+  \item \textbf{单光子雷达（SPAD 阵列）}：使用单光子雪崩二极管（SPAD）作为探测器，灵敏度极高，单个光子即可触发计数，适合远距离、弱回波的空间目标探测\cite{rapp}。
+  \item \textbf{时间相关单光子计数（TCSPC）与直方图}：雷达重复发射成千上万个激光脉冲，记录每个回波光子相对发射时刻的到达时间，按时间分箱累计，得到每个像素的光子计数\textbf{直方图}。每个时间箱称为一个 \textbf{bin}。
+  \item \textbf{时间与距离的换算}：激光往返一次，所以距离 $r = c\,t/2$（$c$ 为光速）。本报告中 bin 宽统一换算为距离，2\,cm 的 bin 宽约相当于 133\,ps 的时间分辨率。
+  \item \textbf{系统冲激响应（IRF）}：激光脉冲本身有宽度，探测器计时也有抖动，因此一个理想的点反射在直方图上表现为一个有宽度的峰，近似为高斯分布，其标准差记为 $\sigma_{\text{IRF}}$。
+  \item \textbf{信号光子与背景光子}：来自目标反射的光子是信号；来自太阳杂散光和探测器暗计数的光子是背景，均匀地分布在所有 bin 上。信号与背景之比称为\textbf{信背比（SBR）}。
+  \item \textbf{泊松分布}：光子计数是随机的。在给定期望值 $\lambda$ 的情况下，实际计数 $h$ 服从泊松分布。因此衡量预测与观测差距时，使用基于泊松分布的\textbf{泊松偏差}，而不是普通的平方误差。
+  \item \textbf{激光反射率 $\rho$}：表面在激光波长下的反射能力，取值 0--1。太阳能板反射率低（约 0.25），回波弱。
+\end{itemize}
+
+\subsection{训练相关}
+\begin{itemize}
+  \item \textbf{损失函数}：衡量“网络当前预测”与“真实观测”差距的数值，训练的目标就是让它变小。
+  \item \textbf{梯度下降与 Adam}：根据损失对网络参数的梯度，沿着让损失减小的方向更新参数。Adam\cite{adam} 是最常用的一种自适应梯度下降算法。
+  \item \textbf{批（batch）与迭代步（iteration）}：每一步只随机抽取一小批光线计算损失并更新一次参数，称为一次迭代。所有数据在多次迭代中被反复使用。
+  \item \textbf{学习率、预热与余弦退火}：学习率决定每一步参数更新的幅度。训练开始时从 0 逐渐增大（预热），之后按余弦曲线逐渐减小（余弦退火），以兼顾前期稳定和后期精细收敛。
+  \item \textbf{逐场景优化}：NeuS 不是“训练一次、处处可用”的通用模型，而是对每颗卫星单独训练一次。训练过程本身就是重建过程。
+  \item \textbf{掩码（mask）}：从光学图像中分割得到的二值图，1 表示该像素属于卫星，0 表示背景。它只作为训练时的监督信号，不是网络的输入。
+\end{itemize}
+
+% ======================================================================
+\section{基本原理}
+
+\subsection{NeuS：基于 SDF 的体渲染}
+NeuS\cite{neus} 用 SDF 网络 $f$ 表示几何，并把 SDF 转换成体渲染所需的不透明度。沿光线取点 $\mathbf{p}_i=\mathbf{o}+t_i\mathbf{d}$（$i=1,\dots,N$），定义 S 型函数 $\Phi_s(x)=\mathrm{sigmoid}(s\,x)$，其中 $s$ 是一个可学习的锐利度参数。第 $i$ 段的不透明度为
+\begin{equation}
+  \alpha_i=\max\!\left(\frac{\Phi_s\big(f(\mathbf{p}_i)\big)-\Phi_s\big(f(\mathbf{p}_{i+1})\big)}{\Phi_s\big(f(\mathbf{p}_i)\big)},\,0\right).
+\end{equation}
+它的含义是：当光线从 SDF 为正的区域进入 SDF 为负的区域（即穿过表面）时，$\alpha_i$ 接近 1，否则接近 0。由此得到每个点的渲染权重
+\begin{equation}
+  w_i = T_i\,\alpha_i,\qquad T_i=\prod_{j<i}(1-\alpha_j),
+\end{equation}
+其中 $T_i$ 表示光线到达第 $i$ 个点之前未被遮挡的概率。像素颜色为各点颜色的加权和：
+\begin{equation}
+  \hat{C}=\sum_{i=1}^{N} w_i\,\mathbf{c}_i,\qquad \hat{W}=\sum_{i=1}^{N} w_i .
+\end{equation}
+$\hat{W}\in[0,1]$ 表示这条光线碰到物体的总概率，用于与掩码比较。$1/s$ 可以理解为“表面的厚度”，训练日志中的 \texttt{s\_val} 即为 $1/s$，它随训练逐渐减小，表示表面越来越锐利。
+
+\subsection{单光子直方图的可微渲染}
+单光子雷达是单站（收发同置）系统，因此每个像素同样对应一条光线。沿光线的 NeuS 权重 $w_i$ 恰好表示“激光在第 $i$ 个点被表面反射的概率”。设第 $i$ 个点到雷达的距离为 $r_i$，激光反射率为 $\rho_i$，入射角余弦为 $\cos\theta_i$（由 SDF 法向得到），则第 $k$ 个 bin 的期望光子数为
+\begin{equation}
+  \lambda_k=\eta\sum_{i=1}^{N} w_i\,\rho_i\cos\theta_i\,P_{ik}+b_v,
+  \label{eq:transient}
+\end{equation}
+\begin{equation}
+  P_{ik}=\Phi\!\left(\frac{e_{k+1}-r_i}{\sigma_i}\right)-\Phi\!\left(\frac{e_{k}-r_i}{\sigma_i}\right),\qquad
+  \sigma_i=\sqrt{\sigma_{\text{IRF}}^2+\Delta_i^2/12},
+\end{equation}
+其中 $e_k,e_{k+1}$ 是第 $k$ 个 bin 的两个边界，$\Phi$ 为标准正态分布函数，$P_{ik}$ 表示 IRF 展宽后落入第 $k$ 个 bin 的比例；$\Delta_i$ 为采样间隔，将其并入方差可使采样较稀时直方图依然平滑；$\eta$ 为光子预算（激光能量、光学效率、探测效率和脉冲数的乘积）；$b_v$ 为第 $v$ 个视角每个 bin 的背景计数。整个计算过程对网络参数可微。
+
+观测计数 $h_k\sim\mathrm{Poisson}(\lambda_k)$，因此用泊松偏差衡量差距：
+\begin{equation}
+  \mathcal{L}_{\text{spl}}=\frac{2}{N_{\text{ph}}+1}\sum_{\text{光线}}\sum_{k}\left[h_k\ln\frac{h_k}{\lambda_k}-(h_k-\lambda_k)\right],
+\end{equation}
+其中 $N_{\text{ph}}$ 为这一批光线的总光子数，用于归一化。泊松偏差非负，当预测与观测完全一致时为 0，它等价于泊松负对数似然（相差一个常数）。
+
+与“先从直方图提取峰值点云、再用点云约束几何”的传统做法相比，直接以直方图作为监督可以利用全部光子信息，在光子少、背景强时更稳健。Transient NeRF\cite{transient} 在神经辐射场中采用了类似的瞬态渲染思路。
+
+\subsection{两种模态如何融合}
+光学分支和单光子分支使用\textbf{同一个 SDF 网络}：两者渲染时用到的权重 $w_i$ 都由同一个 $f$ 计算得到。因此，每一步训练中两种损失产生的梯度会共同修改同一个几何形状。光学数据主要约束轮廓和外观，单光子数据主要约束距离和空区，二者互补。
+
+% ======================================================================
+\section{方法：SatNeuS}
+
+\subsection{总体框架}
+图 \ref{fig:framework} 给出了一次训练迭代的流程。
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  node distance=8mm and 8mm,
+  box/.style={draw,rounded corners=2pt,align=center,minimum height=9mm,text width=50mm,font=\small},
+  opt/.style={box,fill=blue!6},
+  spl/.style={box,fill=orange!10},
+  share/.style={box,fill=gray!10,text width=64mm},
+  arr/.style={-{Stealth[length=2mm]}}]
+  \node[opt] (o1) {光学：随机抽 512 个像素\\（颜色与掩码真值）};
+  \node[spl,right=14mm of o1] (s1) {单光子：随机抽 256 个像素\\（光子直方图真值）};
+  \node[share,below=14mm of $(o1)!0.5!(s1)$] (ray) {每条光线取 128 个点\\（均匀 64 个 + 表面附近 64 个）};
+  \node[share,below=of ray] (sdf) {SDF 网络 $f(\mathbf{x})$（两路共享）\\输出距离 $f$、法向 $\nabla f$、256 维特征};
+  \node[share,below=of sdf] (w) {NeuS 权重 $w_i$};
+  \node[opt,below left=12mm and -22mm of w] (col) {颜色网络 $\to$ 像素颜色 $\hat{C}$\\权重和 $\hat{W}$};
+  \node[spl,below right=12mm and -22mm of w] (tr) {反射率网络 $\to$ 期望直方图 $\lambda_k$\\（式 \ref{eq:transient}）};
+  \node[opt,below=of col] (lo) {$\mathcal{L}_{\text{rgb}}+0.1\,\mathcal{L}_{\text{mask}}+0.1\,\mathcal{L}_{\text{eik}}$};
+  \node[spl,below=of tr] (ls) {$\lambda_{\text{spl}}(t)\,\big(\mathcal{L}_{\text{spl}}+0.1\,\mathcal{L}_{\text{eik}}\big)$};
+  \node[share,below=14mm of $(lo)!0.5!(ls)$] (tot) {总损失 $+\ \lambda_n\mathcal{L}_{\text{smooth}}$\\Adam 反向传播，更新全部网络参数};
+  \draw[arr] (o1) -- (ray); \draw[arr] (s1) -- (ray);
+  \draw[arr] (ray) -- (sdf); \draw[arr] (sdf) -- (w);
+  \draw[arr] (w) -- (col); \draw[arr] (w) -- (tr);
+  \draw[arr] (col) -- (lo); \draw[arr] (tr) -- (ls);
+  \draw[arr] (lo) -- (tot); \draw[arr] (ls) -- (tot);
+\end{tikzpicture}
+\caption{SatNeuS 一次训练迭代的流程。蓝色为光学分支，橙色为单光子分支，灰色为两路共享部分。该过程重复 1 万步}
+\label{fig:framework}
+\end{figure}
+
+\subsection{网络结构}
+网络由三个多层感知机和少量可学习标量组成，总参数量约 85 万，各部分见表 \ref{tab:network}。
+
+\begin{table}[H]
+\centering
+\caption{网络结构}
+\label{tab:network}
+\small
+\begin{tabular}{p{2.6cm}p{4.6cm}p{6.2cm}r}
+\toprule
+模块 & 输入 & 结构 & 参数量 \\
+\midrule
+SDF 网络 & 坐标 $\mathbf{x}$，经 6 个频率的位置编码后为 39 维 & 8 个隐藏层，每层 256 个神经元，Softplus($\beta=100$) 激活，第 4 层跳跃连接（再次拼接输入）；输出 1 维 SDF + 256 维特征；权重归一化；几何初始化为半径 0.5 的球 & 529\,076 \\
+颜色网络 & 坐标 3 维 + 视线方向（4 个频率编码，27 维）+ 法向 3 维 + 特征 256 维，共 289 维 & 4 个隐藏层 $\times$ 256，ReLU 激活，Sigmoid 输出 RGB；权重归一化\cite{wn} & 273\,414 \\
+反射率网络 & 坐标 3 维 + 特征 256 维 & 2 个隐藏层 $\times$ 128，ReLU 激活，Sigmoid 输出 $\rho\in(0,1)$ & 49\,921 \\
+方差参数 & -- & 标量，$s=\exp(10\times\text{variance})$，初值 0.3 & 1 \\
+传感器参数 & -- & 光子预算 $\eta$（对数形式），每个视角的背景 $b_v$（对数形式） & 17 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{位置编码}：直接输入坐标时 MLP 只能学到很平滑的函数。把坐标 $x$ 扩展为 $\big(x,\sin(2^0x),\cos(2^0x),\dots,\sin(2^{L-1}x),\cos(2^{L-1}x)\big)$ 后，网络能表示更多细节\cite{nerf}。SDF 网络取 $L=6$，三维坐标扩展为 $3+3\times2\times6=39$ 维。
+
+\textbf{几何初始化}：把 SDF 网络的初始参数设置成恰好表示一个以原点为球心、半径 0.5 的球，使训练从一个合理的形状开始\cite{sal}。
+
+\textbf{场景归一化}：训练前把场景平移缩放，使卫星落在半径为 1 的球内（本实验中 1 个归一化单位 = 3.762\,m）。所有采样都只在这个单位球内进行。
+
+\subsection{损失函数}
+\begin{align}
+  \mathcal{L}_{\text{rgb}} &= \frac{1}{|\mathcal{R}|}\sum_{\mathbf{r}\in\mathcal{R}}\big\|\hat{C}(\mathbf{r})-C(\mathbf{r})\big\|_1, \\
+  \mathcal{L}_{\text{mask}} &= -\frac{1}{|\mathcal{R}|}\sum_{\mathbf{r}}\Big[M\ln\hat{W}+(1-M)\ln(1-\hat{W})\Big]\quad\text{（完整掩码）}, \\
+  \mathcal{L}_{\text{mask}}^{+} &= -\frac{1}{|\{M=1\}|}\sum_{\mathbf{r}:\,M=1}\ln\hat{W}\quad\text{（掩码仅作正样本）}, \\
+  \mathcal{L}_{\text{eik}} &= \mathbb{E}_{\mathbf{x}}\big(\|\nabla f(\mathbf{x})\|-1\big)^2, \\
+  \mathcal{L}_{\text{smooth}} &= \mathbb{E}_{\mathbf{x}\in\mathcal{S}}\big\|\mathbf{n}(\mathbf{x})-\mathbf{n}(\mathbf{x}+\boldsymbol{\epsilon})\big\|,\quad \mathbf{n}=\nabla f/\|\nabla f\|,\ \boldsymbol{\epsilon}\sim\mathcal{N}(0,0.01^2\mathbf{I}).
+\end{align}
+各项作用如下：
+\begin{itemize}
+  \item $\mathcal{L}_{\text{rgb}}$（颜色损失）：使渲染颜色与图像一致，约束外观和轮廓。
+  \item $\mathcal{L}_{\text{mask}}$（掩码损失）：掩码为 1 时要求光线上某处有表面；掩码为 0 时要求整条光线上都没有表面。多个视角叠加后约束出物体的外轮廓（视觉外壳）。$\mathcal{L}_{\text{mask}}^{+}$ 只保留前一半作用，不再强制掩码为 0 的区域为空。
+  \item $\mathcal{L}_{\text{spl}}$（单光子损失）：使渲染直方图与实测直方图一致，约束表面距离和空区。
+  \item $\mathcal{L}_{\text{eik}}$（Eikonal 正则）：真正的距离函数梯度长度处处为 1，该项迫使网络输出满足这一性质，防止形状退化\cite{igr}。
+  \item $\mathcal{L}_{\text{smooth}}$（法向平滑正则）：在表面点 $\mathcal{S}$（由渲染深度得到）附近随机扰动，要求法向变化小，用于抑制光子噪声造成的凹凸。
+\end{itemize}
+\textbf{单光子空区约束（本周后期加入）}。对每个单光子像素，先用 IRF 匹配滤波找到\emph{第一个}可靠回波的起始距离 $\hat r$（取第一个而非最强的回波，是为了避免把边缘处较暗的前景表面误判为空）。对有回波的光线，要求 $\hat r$ 之前、再留出余量 $m$ 的区段为空：
+\begin{equation}
+  \mathcal{L}_{\text{fs}}=\frac{1}{|\mathcal{R}_{\text{det}}|}\sum_{\mathbf{r}\in\mathcal{R}_{\text{det}}}\ \sum_{i:\,t_i<\hat r-m} w_i,
+  \qquad m=\sigma_{\text{IRF}}+\Delta_{\text{bin}}\approx 5\,\text{cm},
+\end{equation}
+其中 $\mathcal{R}_{\text{det}}$ 为本批中检测到回波的光线。没有回波的像素不施加该约束，因为低反射率的太阳能板本身就可能检测不到回波。用真值检验，约 98\% 的约束区段确实为空，其余约 2\% 来自边缘混合像素。
+
+\textbf{法向平滑衰减（可选）}：$\lambda_n$ 可以从某一步开始线性减小（如从第 5000 步的 0.1 降到第 1 万步的 0.01），以减轻平滑正则对薄结构的“抹圆”作用。
+
+总损失为
+\begin{equation}
+  \mathcal{L}=\underbrace{\mathcal{L}_{\text{rgb}}+0.1\,\mathcal{L}_{\text{mask}}+0.1\,\mathcal{L}_{\text{eik}}}_{\text{光学分支}}
+  +\lambda_{\text{spl}}(t)\underbrace{\big(\mathcal{L}_{\text{spl}}+0.1\,\mathcal{L}_{\text{eik}}+\lambda_{\text{fs}}\mathcal{L}_{\text{fs}}\big)}_{\text{单光子分支}}
+  +\lambda_n(t)\,\mathcal{L}_{\text{smooth}} ,
+\end{equation}
+其中 $\lambda_{\text{fs}}=1$（开启空区约束时）或 0。
+
+\subsection{训练策略}
+\begin{itemize}
+  \item \textbf{光线采样}：每步从所有光学图像中随机抽 512 个像素，从单光子数据中随机抽 256 个像素；单光子像素中一半专门从“有回波”的像素中抽取，并在像素内随机抖动光线位置，以模拟激光光斑覆盖范围。
+  \item \textbf{点采样}：在光线与单位球的交段 $[t_{\text{near}},t_{\text{far}}]$ 内均匀取 64 个点（带随机偏移），再分 4 轮、每轮 16 个点，按“表面落在该段的概率”在表面附近加密，共 128 个点。
+  \item \textbf{单光子损失调度}：$\lambda_{\text{spl}}(t)$ 在第 $t_0$ 步之前为 0，之后在 $T_r$ 步内线性增加到 0.1。前期先让光学建立大致形状，再引入噪声较大的单光子约束。1 万步实验取 $t_0=1000$、$T_r=4000$；2 万步实验取 $t_0=2000$、$T_r=8000$。
+  \item \textbf{光子预算 $\eta$}：可学习，或固定为标定值 20。$\eta$ 与反射率 $\rho$ 相乘，二者只能确定乘积，因此固定 $\eta$ 相当于假设传感器已标定。
+  \item \textbf{学习率}：Adam 优化器，初始学习率 $5\times10^{-4}$。前 $T_w$ 步线性预热，之后余弦退火到初始值的 5\%：
+  \begin{equation}
+    \text{lr}(t)=5\times10^{-4}\times
+    \begin{cases}
+      t/T_w, & t<T_w\\[2pt]
+      0.95\times\dfrac{1+\cos\big(\pi\,\frac{t-T_w}{T-T_w}\big)}{2}+0.05, & t\ge T_w
+    \end{cases}
+  \end{equation}
+  其中 $T$ 为总步数。1 万步实验 $T_w=2500$，2 万步实验 $T_w=5000$。
+\end{itemize}
+
+\subsection{网格提取与评价指标}
+训练结束后，在单位球的包围盒内以 $512^3$ 的分辨率查询 SDF，用 Marching Cubes\cite{mc} 提取零等值面，再变换回米制世界坐标。在预测网格和真值网格表面各均匀采样 20 万个点，计算：
+\begin{itemize}
+  \item \textbf{准确度 Acc}：预测点到真值表面的平均距离，衡量“重建出来的东西对不对”；
+  \item \textbf{完整度 Comp}：真值点到预测表面的平均距离，衡量“该有的部分有没有重建出来”；
+  \item \textbf{Chamfer 距离 CD}：$(\text{Acc}+\text{Comp})/2$，综合指标，越小越好；
+  \item \textbf{精确率 P、召回率 R 与 F-score}：给定距离阈值 $\tau$，P 为距真值表面小于 $\tau$ 的预测点比例，R 为距预测表面小于 $\tau$ 的真值点比例，$F=2PR/(P+R)$，越大越好。取 $\tau=7.8$\,cm 和 $3.9$\,cm（分别为真值包围盒对角线 7.83\,m 的 1\% 和 0.5\%）。
+\end{itemize}
+真值网格只用于评测，从不参与训练。
+
+% ======================================================================
+\section{实验设置}
+
+\subsection{合成卫星}
+合成卫星由简单几何体拼成（表 \ref{tab:sat}），翼展约 6.3\,m。为接近真实情况，整体施加了随机姿态，并放在偏离坐标原点的位置。
+
+\begin{table}[H]
+\centering
+\caption{合成卫星的组成}
+\label{tab:sat}
+\small
+\begin{tabular}{lllc}
+\toprule
+部件 & 形状与尺寸 & 光学颜色 & 激光反射率 $\rho$ \\
+\midrule
+本体 & 长方体 $1.2\times1.2\times1.6$\,m & 金色（隔热包覆层） & 0.60 \\
+太阳能板 $\times2$ & 平板 $2.4\times1.0\times0.06$\,m & 深蓝 & 0.25 \\
+支撑杆 $\times2$ & 圆柱，半径 5\,cm，长 45\,cm & 灰色 & 0.50 \\
+碟形天线 & 锥面，直径 1.1\,m，高 0.3\,m & 白色 & 0.85 \\
+天线杆 & 圆柱，半径 3.5\,cm，长 70\,cm & 灰色 & 0.50 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{数据仿真}
+\textbf{光学图像}：48 个相机均匀分布在距卫星 14\,m 的球面上（俯仰角 $-60^\circ$ 至 $75^\circ$），图像分辨率 $256\times256$。对每个像素做光线追踪，按漫反射加少量镜面高光着色，背景为黑色太空。
+
+\textbf{单光子数据}：16 个雷达视角，距离 60\,m，SPAD 阵列 $64\times64$。每个像素打 $3\times3$ 根子光线模拟光斑足迹；按式 \eqref{eq:transient} 计算期望光子数后进行泊松采样。主要参数见表 \ref{tab:spl}。
+
+\begin{table}[H]
+\centering
+\caption{单光子仿真参数}
+\label{tab:spl}
+\small
+\begin{tabular}{lll}
+\toprule
+参数 & 取值 & 说明 \\
+\midrule
+bin 宽 & 2\,cm & 约合 133\,ps 时间分辨率 \\
+IRF 标准差 $\sigma_{\text{IRF}}$ & 3\,cm & 约合 200\,ps \\
+距离门长度 & 9.8\,m（490 个 bin） & 覆盖整颗卫星 \\
+信号光子 $\eta$ & 20 光子/像素 & 反射率为 1、正入射、像素被完全覆盖时 \\
+背景 & 0.01 光子/bin & 每像素约 4.9 个背景光子 \\
+实际有回波像素的平均信号光子数 & 约 9.7 & 即每个像素约 10 个信号光子、5 个背景光子 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{两个场景}
+\begin{itemize}
+  \item \textbf{场景 A（正常光照）}：太阳方向固定，大部分图像中卫星被照亮；掩码为真实轮廓。
+  \item \textbf{场景 B（强逆光）}：每张图中太阳都在卫星背后，与视线方向偏 $20^\circ$ 至 $35^\circ$（刚好在画面外），卫星朝向相机的一面基本处于阴影中；图像中加入镜头眩光和传感器噪声（读出噪声 0.01），训练时假设眩光可以完美扣除；掩码由去眩光后的图像阈值分割得到，与真实轮廓的平均 IoU 仅约 0.10（图 \ref{fig:backlit}）。
+\end{itemize}
+两个场景的卫星几何与单光子数据完全相同，只有光学图像的光照条件不同。
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.8\linewidth]{sceneB_backlit_images.png}
+\caption{场景 B 样例。第 1 行为相机原图（含眩光），第 2 行为去眩光后的训练图像，第 3 行为阈值分割得到的掩码}
+\label{fig:backlit}
+\end{figure}
+
+\subsection{对比方法与实现细节}
+表 \ref{tab:runs} 列出了全部实验。传统基线 A1 不使用神经网络：对每个单光子像素的直方图减去背景后用 IRF 做匹配滤波，峰值超过阈值（4 倍噪声标准差且不少于约 2.4 个光子）则判为有回波，并按峰值位置反投影成三维点。
+
+\begin{table}[H]
+\centering
+\caption{实验编号与结果位置（路径相对于本地训练输出目录 \texttt{exp/}，A1 除外；训练输出体积较大，未上传仓库）}
+\label{tab:runs}
+\small
+\begin{tabular}{llllp{5cm}}
+\toprule
+编号 & 场景 & 方法 & 步数 & 结果文件夹 \\
+\midrule
+A1 & A & 传统匹配滤波点云 & -- & \texttt{data/toy\_sat/spl/points.ply} \\
+A2 & A & 仅光学（NeuS） & 2 万 & \texttt{sceneA\_normal/A2\_optical} \\
+A3 & A & 融合 v1 & 2 万 & \texttt{sceneA\_normal/A3\_fusion\_v1} \\
+A4 & A & 融合 v2（$\eta$ 可学习） & 2 万 & \texttt{sceneA\_normal/A4\_fusion\_v2} \\
+A5 & A & 融合 v2 + 固定 $\eta$ & 2 万 & \texttt{sceneA\_normal/A5\_fusion\_v2\_fixeta} \\
+\midrule
+B1 & B & 仅光学（完整掩码） & 1 万 & \texttt{sceneB\_backlit/B1\_optical} \\
+B2 & B & 仅光学（掩码仅正样本） & 1 万 & \texttt{sceneB\_backlit/B2\_optical\_posmask} \\
+B3 & B & 仅单光子 & 1 万 & \texttt{sceneB\_backlit/B3\_spl\_only} \\
+B4 & B & 融合（平滑 0.02，完整掩码） & 1 万 & \texttt{sceneB\_backlit/B4\_fusion\_smooth002} \\
+B5 & B & 融合（平滑 0.1，完整掩码） & 1 万 & \texttt{sceneB\_backlit/B5\_fusion\_smooth01} \\
+B6 & B & 融合（平滑 0.1，掩码仅正样本） & 1 万 & \texttt{sceneB\_backlit/B6\_fusion\_posmask} \\
+B6-L & B & 同 B6，训练 5 万步 & 5 万 & \texttt{sceneB\_backlit/B6L\_fusion\_posmask\_50k} \\
+B7 & B & B6 + 单光子空区约束 & 1 万 & \texttt{sceneB\_backlit/B7\_fusion\_freespace} \\
+B8 & B & B6 + 平滑衰减 & 1 万 & \texttt{sceneB\_backlit/B8\_fusion\_smoothdecay} \\
+B9 & B & B6 + 空区约束 + 平滑衰减 & 1 万 & \texttt{sceneB\_backlit/B9\_fusion\_freespace\_smoothdecay} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+实现细节：PyTorch 2.x，单块 NVIDIA RTX 5090，WSL2 + Ubuntu。单个实验单独运行约 15 步/秒，多个实验并行时每个约 7--8 步/秒；1 万步实验约 20--30 分钟。每组实验只运行一次，且本周的实验均未固定随机种子（代码已补充 \texttt{general.seed} 选项，供后续重复实验使用）。场景 A 正在按场景 B 的 1 万步设置重跑，完成后将替换本报告中的场景 A 结果。
+
+% ======================================================================
+\section{实验结果}
+表中 \cmark{} 表示使用该模块，\xmark{} 表示不使用，-- 表示不适用；加粗为该场景最优值。
+
+\input{tables_body.tex}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{sceneA_normal_20k.png}
+\caption{场景 A 重建结果（统一灰色着色，3 个视角）。从左到右：真值、A2 仅光学、A3 融合 v1、A4 融合 v2、A5 融合 v2 + 固定 $\eta$}
+\label{fig:resA}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{sceneB_backlit_10k.png}
+\caption{场景 B 重建结果。从左到右：真值、B2 仅光学（掩码仅正样本）、B3 仅单光子、B5 融合（完整掩码）、B6 融合（掩码仅正样本）。B1 未能提取到表面，故未列出}
+\label{fig:resB}
+\end{figure}
+
+\subsection{延长训练实验}
+为检验更长的训练能否继续提升 B6，以与 B6 完全相同的配置训练 5 万步（记为 B6-L），每 1 万步导出一次网格。由于学习率按总步数安排，B6-L 在第 1 万步时学习率尚未退火，与专门训练 1 万步的 B6 不完全等价；最终比较以 B6 与 B6-L 第 5 万步为准，中间结果用于观察趋势。
+
+\begin{table}[H]
+\centering
+\begin{threeparttable}
+\caption{B6 配置延长训练的几何精度随步数的变化}
+\label{tab:long}
+\small
+\begin{tabular}{lcccccccc}
+\toprule
+网格 & Acc/cm$\downarrow$ & Comp/cm$\downarrow$ & CD/cm$\downarrow$ & P$\uparrow$ & R$\uparrow$ & F@7.8cm$\uparrow$ & F@3.9cm$\uparrow$ & \texttt{s\_val} \\
+\midrule
+B6（训练 1 万步）   & \textbf{4.73} & \textbf{2.02} & \textbf{3.38} & \textbf{0.873} & 0.986 & \textbf{0.926} & \textbf{0.884} & -- \\
+\midrule
+B6-L 第 1 万步 & 5.09 & 2.13 & 3.61 & 0.871 & 0.981 & 0.923 & 0.858 & 0.0084 \\
+B6-L 第 2 万步 & 6.74 & 2.30 & 4.52 & 0.791 & 0.986 & 0.878 & 0.799 & 0.0076 \\
+B6-L 第 3 万步 & 7.22 & 2.33 & 4.78 & 0.755 & 0.989 & 0.857 & 0.765 & 0.0069 \\
+B6-L 第 4 万步 & 8.47 & 2.93 & 5.70 & 0.735 & 0.990 & 0.844 & 0.632 & 0.0059 \\
+B6-L 第 5 万步 & 8.35 & 2.46 & 5.40 & 0.728 & \textbf{0.991} & 0.839 & 0.740 & 0.0052 \\
+\bottomrule
+\end{tabular}
+\begin{tablenotes}\footnotesize
+\item \texttt{s\_val} 取该步之前 500 步的平均值。同期训练 PSNR 由 41.5\,dB 升至 42.3\,dB，单光子拟合误差（泊松偏差）由 5.53 降至 5.41。
+\end{tablenotes}
+\end{threeparttable}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{sceneB_B6_long_training.png}
+\caption{B6-L 在不同训练步数的重建结果。从左到右：真值、第 1 万步、第 2 万步、第 3 万步、第 5 万步。本体始终清晰，太阳能板随训练逐渐变厚、外鼓}
+\label{fig:long}
+\end{figure}
+
+\subsection{空区约束与平滑衰减实验}
+针对 B6 太阳能板偏厚的问题，在 B6 配置上分别加入单光子空区约束（B7）、法向平滑衰减（B8）及二者同时加入（B9），均训练 1 万步。定量结果见表 \ref{tab:ablation_backlit} 与表 \ref{tab:metrics_all} 中的 B6--B9，重建结果见图 \ref{fig:fs}。
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{sceneB_freespace_ablation.png}
+\caption{空区约束与平滑衰减的消融（训练 1 万步）。从左到右：真值、B6、B7（+空区约束）、B8（+平滑衰减）、B9（二者同时加入）}
+\label{fig:fs}
+\end{figure}
+
+% ======================================================================
+\section{结果分析}
+
+\subsection{场景 A：正常光照}
+\begin{enumerate}
+  \item \textbf{直接融合反而变差。} 融合 v1（A3）的 Chamfer 为 7.17\,cm，远差于仅光学（A2）的 2.18\,cm，而且从 1 万步到 2 万步持续变差（5.9\,cm $\to$ 7.2\,cm）。从图 \ref{fig:resA} 可见其表面坑洼、太阳能板破洞。原因是每个像素只有约 10 个信号光子，网络把光子噪声也拟合成了几何。
+  \item \textbf{损失调度与法向平滑有效。} 融合 v2（A4）的 F@3.9cm 从 0.531 提高到 0.899，几何恢复正常。
+  \item \textbf{固定 $\eta$ 进一步提升精度。} $\eta$ 可学习时会从 20 漂移到 40 以上，但单光子拟合误差与固定 $\eta$ 时几乎相同，说明数据无法区分 $\eta$ 与 $\rho$ 的绝对大小。固定 $\eta$ 后（A5），Chamfer 为 1.76\,cm，F@3.9cm 为 0.956，各项指标在场景 A 中均为最优，比仅光学好约 20\%。
+  \item \textbf{细节仍不如仅光学。} 尽管指标更好，A5 的平面有轻微波纹、棱角偏圆，细天线杆没有重建出来；仅光学的表面更干净。融合方法的 \texttt{s\_val} 停在约 0.0054，而仅光学可降到 0.0014。
+\end{enumerate}
+
+\subsection{场景 B：强逆光}
+\begin{enumerate}
+  \item \textbf{仅光学完全失效。} 使用完整掩码时（B1），训练结束时 SDF 在整个空间均为正，几何完全消失；掩码仅作正样本时（B2），又因为没有任何“这里是空的”信息，形状膨胀成填满空间的一大团（Chamfer 74.68\,cm）。两者训练 PSNR 都约为 39\,dB：图像几乎全黑，输出全黑也能得到高 PSNR，因此该场景下 PSNR 不能反映重建质量。
+  \item \textbf{完整掩码会挖掉太阳能板。} 阴影中的太阳能板分割不出来，掩码在那里为 0，$\mathcal{L}_{\text{mask}}$ 会把这些光线上的表面全部移除。太阳能板反射率低（0.25）、单光子信号弱，不足以抵消这一错误信号，因此 B4、B5 只重建出本体，召回率分别仅为 0.242 和 0.529。
+  \item \textbf{掩码仅作正样本解决了这一问题。} B6 召回率达到 0.987，Chamfer 3.37\,cm，比仅单光子（B3，16.16\,cm）提高约 4.8 倍。此时光学掩码只提供“这里有物体”的证据，“这里是空的”由不受太阳照明影响的单光子数据判断，两种模态的作用互补。
+  \item \textbf{法向平滑权重 0.1 优于 0.02。} B5 相比 B4，Acc 从 5.04\,cm 降到 2.49\,cm，表面明显更平整。
+\end{enumerate}
+
+\subsection{延长训练}
+\begin{enumerate}
+  \item \textbf{训练越久，几何越差。} B6-L 从第 1 万步到第 5 万步，Chamfer 由 3.61\,cm 增至 5.40\,cm，精确率由 0.871 降至 0.728，而召回率始终约 0.99。说明重建结果没有缺失部件，而是多出了不该有的体积。图 \ref{fig:long} 显示，多出的体积集中在太阳能板：本体始终清晰，太阳能板逐渐变厚、外鼓。
+  \item \textbf{数据拟合在变好，几何却在变差。} 同期训练 PSNR 和单光子拟合误差都在改善，说明网络更好地解释了观测数据，但这些数据本身不足以确定太阳能板的厚度：逆光图像中太阳能板几乎全黑，掩码又只提供“有物体”的证据；太阳能板激光反射率低，单光子回波弱，也不足以把它周围的空间“挖空”。
+  \item \textbf{锐利度不是瓶颈。} 训练到 5 万步时 \texttt{anneal\_end} 对应的锐化过渡已经完成，\texttt{s\_val} 降到 0.0052，但几何并没有变好。因此上周推测的“锐利度停滞导致棱角偏圆”至少不是 B6 的主要问题，关键在于空区约束不足。
+  \item \textbf{结果的波动范围。} B6-L 第 1 万步（3.61\,cm）与 B6（3.38\,cm）的设置相近，二者相差约 0.2\,cm，可作为同类实验随机波动的粗略参考。
+\end{enumerate}
+
+\subsection{空区约束与平滑衰减}
+\begin{enumerate}
+  \item \textbf{空区约束有效地解决了太阳能板变厚的问题（B7）。} 与 B6 相比，Acc 由 4.72\,cm 降至 2.19\,cm，精确率由 0.874 提高到 0.944，召回率基本不变（0.984），Chamfer 由 3.37\,cm 降至 2.07\,cm。图 \ref{fig:fs} 中太阳能板明显变薄。这说明多出的体积确实来自“空区无人约束”，而有回波光线上“回波之前为空”这一判断即使在低反射率表面上也足够可靠。
+  \item \textbf{平滑衰减有一定帮助，但会带来碎片（B8）。} Chamfer 由 3.37\,cm 降至 2.83\,cm，但网格中的独立碎块由 6 个增加到 22 个，说明平滑权重减小后噪声重新出现。
+  \item \textbf{二者同时加入反而变差（B9）。} Chamfer 为 5.28\,cm，一侧太阳能板长出一大团超出真实范围的体积。可能的原因是平滑权重减小后，没有回波检测的方向缺乏约束，形状在这些方向上自由增长；也可能是单次训练的随机偏差。由于本周实验未固定随机种子，需要多种子重复实验才能确定。
+\end{enumerate}
+
+\subsection{小结}
+光学条件良好时，融合带来小幅提升；光学条件恶劣时，融合是唯一能重建出完整卫星的方法。方法上的关键设计有三点：单光子损失延后并逐步加入、法向平滑正则、掩码仅作正样本。仅靠掩码正样本时，继续训练会使低反射率的太阳能板逐渐变厚；加入单光子空区约束后（B7），强逆光场景 Chamfer 达到 2.07\,cm，是本周最好的结果，可作为下一阶段的主方法。
+
+% ======================================================================
+\section{存在的问题}
+\begin{itemize}
+  \item \textbf{统计可靠性不足}：每组只运行一次且未固定随机种子。设置相近的两次实验（B6 与 B6-L 第 1 万步）相差约 0.2\,cm，场景 A 中各方法约 0.4\,cm 的差距可能处于随机波动范围内。
+  \item \textbf{低反射率结构周围的空区约束}：B6 的太阳能板偏厚，延长训练后进一步变厚。加入单光子空区约束（B7）后明显改善，但尚未验证 B7 在延长训练下是否稳定，也未在多个随机种子下重复。
+  \item \textbf{空区约束与平滑衰减同时使用时失败（B9）}：原因尚不确定，需要多种子实验区分是方法冲突还是随机偏差。
+  \item \textbf{场景 A 的细节不如仅光学}：融合方法的平面有轻微波纹、棱角偏圆、细天线杆缺失。延长训练实验表明，锐利度参数并不是主要原因，可能与法向平滑或单光子噪声有关，有待消融确认。
+  \item \textbf{两个场景训练步数不一致}：场景 A 为 2 万步，场景 B 为 1 万步，数值不能跨场景直接比较。
+  \item \textbf{仿真较理想}：位姿精确已知、两种模态天然对齐；不考虑单光子探测器的堆积效应和卫星运动；假设眩光可完美扣除；卫星由简单几何体构成。
+\end{itemize}
+
+\section{下周计划（2026-12-07 至 2026-12-13）}
+\begin{itemize}[label=\todo]
+  \item B7（空区约束）与 B9（空区约束 + 平滑衰减）各用 3 个随机种子重复，确认 B7 的提升是否稳定、B9 的失败是否偶然
+  \item B7 配置延长训练到 5 万步，检验空区约束能否阻止太阳能板随训练变厚
+  \item 场景 A 按 1 万步设置重跑（\texttt{scripts/run\_sceneA\_10k.sh}，含 A6、A7），统一两个场景的训练设置并更新表格
+  \item 补做“融合 + 空区约束、不用掩码”实验（B10），判断融合方法是否还需要掩码
+  \item 信号光子数（1 / 5 / 20）与信背比的敏感性实验，检验空区约束在更少光子时是否仍然可靠
+  \item 寻找更真实的卫星三维模型，替换当前的简单几何体卫星
+  \item 把方法和初步结果写进开题报告的“研究方案”和“可行性分析”部分
+\end{itemize}
+
+% ======================================================================
+\begin{thebibliography}{99}
+\bibitem{neus} WANG P, LIU L, LIU Y, et al. NeuS: learning neural implicit surfaces by volume rendering for multi-view reconstruction[C]//Advances in Neural Information Processing Systems 34 (NeurIPS 2021). 2021: 27171-27183.
+\bibitem{colmap} SCH\"ONBERGER J L, FRAHM J M. Structure-from-motion revisited[C]//Proceedings of the IEEE Conference on Computer Vision and Pattern Recognition (CVPR). 2016: 4104-4113.
+\bibitem{vggt} WANG J, CHEN M, KARAEV N, et al. VGGT: visual geometry grounded transformer[C]//Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR). 2025.
+\bibitem{rapp} RAPP J, GOYAL V K. A few photons among many: unmixing signal and noise for photon-efficient active imaging[J]. IEEE Transactions on Computational Imaging, 2017, 3(3): 445-459.
+\bibitem{adam} KINGMA D P, BA J. Adam: a method for stochastic optimization[C]//International Conference on Learning Representations (ICLR). 2015.
+\bibitem{transient} MALIK A, MIRDEHGHAN P, NOUSIAS S, et al. Transient neural radiance fields for lidar view synthesis and 3D reconstruction[C]//Advances in Neural Information Processing Systems 36 (NeurIPS 2023). 2023.
+\bibitem{wn} SALIMANS T, KINGMA D P. Weight normalization: a simple reparameterization to accelerate training of deep neural networks[C]//Advances in Neural Information Processing Systems 29 (NIPS 2016). 2016: 901-909.
+\bibitem{nerf} MILDENHALL B, SRINIVASAN P P, TANCIK M, et al. NeRF: representing scenes as neural radiance fields for view synthesis[C]//European Conference on Computer Vision (ECCV). Cham: Springer, 2020: 405-421.
+\bibitem{sal} ATZMON M, LIPMAN Y. SAL: sign agnostic learning of shapes from raw data[C]//Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR). 2020: 2565-2574.
+\bibitem{igr} GROPP A, YARIV L, HAIM N, et al. Implicit geometric regularization for learning shapes[C]//Proceedings of the 37th International Conference on Machine Learning (ICML). PMLR, 2020: 3789-3799.
+\bibitem{mc} LORENSEN W E, CLINE H E. Marching cubes: a high resolution 3D surface construction algorithm[J]. ACM SIGGRAPH Computer Graphics, 1987, 21(4): 163-169.
+\end{thebibliography}
+
+% ======================================================================
+\appendix
+\section{术语与参数速查}
+\label{app:glossary}
+
+\subsection{术语表}
+\small
+\begin{longtable}{p{3.4cm}p{11.6cm}}
+\toprule
+术语 & 解释 \\
+\midrule
+\endhead
+SDF & 符号距离函数，空间点到物体表面的距离，外正内负，表面为 0 \\
+NeuS & 用 SDF 网络表示几何、通过体渲染从多视角图像重建表面的方法\cite{neus} \\
+NeRF & 神经辐射场\cite{nerf}，用网络表示每个点的密度和颜色，NeuS 在其基础上改用 SDF 表示几何 \\
+体渲染 & 沿光线把各点颜色按权重混合成像素颜色的过程，可微 \\
+渲染权重 $w_i$ & 光线在第 $i$ 个点碰到表面的概率 \\
+权重和 $\hat{W}$ & 一条光线碰到物体的总概率，用于与掩码比较 \\
+\texttt{s\_val} & 训练日志中的 $1/s$，可理解为表面的“厚度”，越小越锐利 \\
+\texttt{anneal\_end} & 渲染公式从平滑形式过渡到锐利形式所用的步数（cos anneal），默认 5 万步 \\
+位置编码 & 把坐标映射为多个频率的正余弦，使网络能表示细节 \\
+几何初始化 & 让 SDF 网络初始时表示一个球，便于稳定训练 \\
+跳跃连接 & 在网络中间层再次拼接输入，帮助深层网络保留位置信息 \\
+权重归一化 & 一种对网络权重重新参数化的技巧，使训练更稳定 \\
+Eikonal 正则 & 要求 SDF 梯度长度为 1，使网络输出是合格的距离函数 \\
+法向平滑正则 & 要求表面相邻点的法向接近，抑制噪声造成的凹凸 \\
+层次采样 & 先均匀取点，再在表面附近加密取点 \\
+SPAD & 单光子雪崩二极管，单光子雷达的探测器 \\
+TCSPC & 时间相关单光子计数，按到达时间累计光子形成直方图 \\
+bin & 直方图中的一个时间（距离）区间 \\
+IRF & 系统冲激响应，理想点反射在直方图上形成的峰形 \\
+信背比（SBR） & 信号光子数与背景光子数之比 \\
+光子预算 $\eta$ & 反射率为 1 时每个像素可收到的期望信号光子数 \\
+背景 $b_v$ & 每个视角每个 bin 的平均背景光子数，可学习 \\
+泊松偏差 & 衡量光子计数预测与观测差距的损失，符合光子计数的统计规律 \\
+单站雷达 & 发射与接收位于同一位置，因此回波方向与入射方向相同 \\
+掩码 & 从光学图像分割出的“哪些像素是卫星”，作为监督信号 \\
+空区（视线）约束 & 激光在第一个回波之前一路畅通，因此这一段光线上不应有表面 \\
+匹配滤波 & 用 IRF 形状的模板与直方图做相关，以在噪声中检测回波 \\
+随机种子 & 控制训练中随机抽样的初始值；固定后可复现结果，换不同种子可评估结果的波动 \\
+BCE & 二元交叉熵，掩码损失使用的度量 \\
+视觉外壳 & 多个视角轮廓共同包围出的区域，掩码监督的效果相当于它 \\
+Marching Cubes & 从格点上的 SDF 值提取零等值面三角网格的算法\cite{mc} \\
+Chamfer 距离 & 两个表面之间双向平均距离的均值 \\
+F-score & 给定阈值下精确率与召回率的调和平均 \\
+PSNR & 峰值信噪比，衡量渲染图像与真实图像的相似度，单位 dB \\
+Adam & 自适应学习率的梯度下降优化器 \\
+预热 / 余弦退火 & 学习率先线性升高，再按余弦曲线下降 \\
+checkpoint & 训练中保存的网络参数文件，可用于继续训练或导出网格 \\
+\bottomrule
+\end{longtable}
+\normalsize
+
+\subsection{主要参数}
+\small
+\begin{longtable}{p{4.6cm}p{2.6cm}p{7.8cm}}
+\toprule
+配置项 & 取值 & 含义 \\
+\midrule
+\endhead
+\texttt{train.end\_iter} & 10000 / 20000 & 总训练步数 \\
+\texttt{train.batch\_size} & 512 & 每步光学光线数 \\
+\texttt{train.spl\_batch\_size} & 256 & 每步单光子光线数 \\
+\texttt{train.learning\_rate} & $5\times10^{-4}$ & 初始学习率 \\
+\texttt{train.learning\_rate\_alpha} & 0.05 & 余弦退火终点相对初始学习率的比例 \\
+\texttt{train.warm\_up\_end} & 2500 / 5000 & 学习率预热步数 \\
+\texttt{train.anneal\_end} & 50000 & 渲染锐利化过渡步数 \\
+\texttt{train.spl\_start\_iter} & 1000 / 2000 & 单光子损失开始加入的步数 \\
+\texttt{train.spl\_ramp\_iters} & 4000 / 8000 & 单光子权重线性升到满值所用步数 \\
+\texttt{loss\_weights.spl} & 0.1（v1 为 0.5） & 单光子损失最终权重 $\lambda_{\text{spl}}$ \\
+\texttt{loss\_weights.mask} & 0.1 & 掩码损失权重 \\
+\texttt{loss\_weights.eikonal} & 0.1 & Eikonal 正则权重 \\
+\texttt{loss\_weights.normal\_smooth} & 0.02 / 0.1 & 法向平滑权重 $\lambda_n$ \\
+\texttt{train.normal\_smooth\_eps} & 0.01 & 法向平滑扰动半径（归一化单位，约 3.8\,cm） \\
+\texttt{train.mask\_mode} & bce / positive\_only / none & 掩码用法：完整 / 仅正样本 / 不使用 \\
+\texttt{spl.eta\_init}、\texttt{spl.learn\_eta} & 20、false & 固定光子预算 $\eta$ \\
+\texttt{loss\_weights.spl\_free\_space} & 0 / 1.0 & 单光子空区约束权重 $\lambda_{\text{fs}}$ \\
+\texttt{train.free\_space\_margin} & 1.0 & 空区约束余量（IRF 标准差的倍数，另加 1 个 bin） \\
+\texttt{train.normal\_smooth\_final} & 0.01 & 法向平滑衰减的终值（不设则不衰减） \\
+\texttt{train.normal\_smooth\_decay\_start} & 5000 & 法向平滑开始衰减的步数 \\
+\texttt{general.seed} & 不设 & 随机种子 \\
+\texttt{neus\_renderer.n\_samples} & 64 & 每条光线均匀采样点数 \\
+\texttt{neus\_renderer.n\_importance} & 64 & 每条光线表面附近加密点数 \\
+\texttt{neus\_renderer.up\_sample\_steps} & 4 & 加密采样轮数 \\
+\texttt{variance\_network.init\_val} & 0.3 & 锐利度参数初值，对应初始 \texttt{s\_val} $\approx0.05$ \\
+\bottomrule
+\end{longtable}
+\normalsize
+
+\end{document}

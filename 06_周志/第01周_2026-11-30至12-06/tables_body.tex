@@ -1,0 +1,102 @@
+% ============================================================================
+% SatNeuS 实验表格（可直接 \input 到论文正文）
+% 需要宏包：booktabs, multirow, makecell, threeparttable, pifont
+%   \newcommand{\cmark}{\ding{51}}  \newcommand{\xmark}{\ding{55}}
+% 指标：Acc/Comp/CD 单位 cm（越小越好）；P/R/F 为 F-score 阈值下的精确率/召回率（越大越好）
+% GT 包围盒对角线 7.83 m；F@7.8 = 1% 对角线阈值，F@3.9 = 0.5% 对角线阈值
+% ============================================================================
+
+% ---------------------------------------------------------------- 表1 场景A 消融
+\begin{table}[htbp]
+  \centering
+  \begin{threeparttable}
+  \caption{场景A（正常光照）消融实验，训练 2 万步}
+  \label{tab:ablation_normal}
+  \small
+  \begin{tabular}{clccccccc}
+    \toprule
+    编号 & 方法 & 光学 & 单光子直方图 & 损失调度\tnote{a} & 法向平滑 & 固定 $\eta$ & CD/cm$\downarrow$ & F@3.9cm$\uparrow$ \\
+    \midrule
+    A1 & 传统匹配滤波点云 & \xmark & \cmark\tnote{b} & -- & -- & -- & 7.14 & 0.582 \\
+    A2 & NeuS（仅光学）   & \cmark & \xmark & -- & -- & -- & 2.18 & 0.805 \\
+    A3 & 融合 v1          & \cmark & \cmark & \xmark & \xmark & \xmark & 7.17 & 0.531 \\
+    A4 & 融合 v2          & \cmark & \cmark & \cmark & \cmark & \xmark & 2.34 & 0.899 \\
+    A5 & 融合 v2 + 标定   & \cmark & \cmark & \cmark & \cmark & \cmark & \textbf{1.76} & \textbf{0.956} \\
+    \bottomrule
+  \end{tabular}
+  \begin{tablenotes}\footnotesize
+    \item[a] 单光子损失第 2000 步起在 8000 步内线性增大到 $\lambda_\mathrm{spl}=0.1$；不勾选时从第 0 步起即为 $\lambda_\mathrm{spl}=0.5$。
+    \item[b] 不经神经网络：逐像素匹配滤波提取峰值后反投影为点云，直接与真值比较。
+  \end{tablenotes}
+  \end{threeparttable}
+\end{table}
+
+% ---------------------------------------------------------------- 表2 场景B 消融
+\begin{table}[htbp]
+  \centering
+  \begin{threeparttable}
+  \caption{场景B（强逆光）消融实验，训练 1 万步}
+  \label{tab:ablation_backlit}
+  \small
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{clccccccc}
+    \toprule
+    编号 & 方法 & 光学 & 单光子 & 法向平滑\tnote{a} & 仅正样本掩码\tnote{b} & 空区约束\tnote{c} & CD/cm$\downarrow$ & F@3.9cm$\uparrow$ \\
+    \midrule
+    B1 & NeuS（仅光学）   & \cmark & \xmark & --   & \xmark & --     & \multicolumn{2}{c}{未得到表面\tnote{d}} \\
+    B2 & NeuS（仅光学）   & \cmark & \xmark & --   & \cmark & --     & 74.68 & 0.001 \\
+    B3 & 仅单光子         & \xmark & \cmark & 0    & --     & \xmark & 16.16 & 0.481 \\
+    B4 & 融合             & \cmark & \cmark & 0.02 & \xmark & \xmark & 43.16 & 0.196 \\
+    B5 & 融合             & \cmark & \cmark & 0.1  & \xmark & \xmark & 37.12 & 0.602 \\
+    B6 & 融合             & \cmark & \cmark & 0.1  & \cmark & \xmark & 3.37 & 0.886 \\
+    B7 & 融合（本文）     & \cmark & \cmark & 0.1  & \cmark & \cmark & \textbf{2.07} & \textbf{0.919} \\
+    B8 & 融合             & \cmark & \cmark & 0.1$\to$0.01 & \cmark & \xmark & 2.83 & 0.904 \\
+    B9 & 融合             & \cmark & \cmark & 0.1$\to$0.01 & \cmark & \cmark & 5.28 & 0.853 \\
+    \bottomrule
+  \end{tabular}
+  \begin{tablenotes}\footnotesize
+    \item[a] 法向平滑权重；“0.1$\to$0.01”表示从第 5000 步起线性衰减到 0.01。
+    \item[b] 光学掩码只作为“此处有物体”的正样本证据，不再约束掩码为 0 的区域为空。
+    \item[c] 单光子空区（视线）约束：有回波的光线在第一个回波之前应为空，权重 1.0（乘以单光子损失权重）。
+    \item[d] 训练结束时 SDF 在整个空间均为正，Marching Cubes 提取不到等值面。
+    \item 融合实验均采用损失调度并固定 $\eta=20$；B 组光学掩码由图像阈值分割得到，与真实轮廓的平均 IoU 约为 0.10。
+  \end{tablenotes}
+  \end{threeparttable}
+\end{table}
+
+% ---------------------------------------------------------------- 表3 完整指标
+\begin{table}[htbp]
+  \centering
+  \begin{threeparttable}
+  \caption{全部实验的几何精度指标}
+  \label{tab:metrics_all}
+  \small
+  \begin{tabular}{llccccccc}
+    \toprule
+    场景 & 编号 & Acc/cm$\downarrow$ & Comp/cm$\downarrow$ & CD/cm$\downarrow$ & P$\uparrow$ & R$\uparrow$ & F@7.8cm$\uparrow$ & F@3.9cm$\uparrow$ \\
+    \midrule
+    \multirow{5}{*}{\makecell{A\\正常光照}}
+      & A1 & 9.84 & 4.44 & 7.14 & 0.971 & 0.951 & 0.961 & 0.582 \\
+      & A2 & 2.09 & 2.28 & 2.18 & 0.995 & 0.990 & 0.992 & 0.805 \\
+      & A3 & 8.25 & 6.09 & 7.17 & 0.650 & 0.833 & 0.730 & 0.531 \\
+      & A4 & 2.16 & 2.52 & 2.34 & \textbf{1.000} & 0.990 & 0.995 & 0.899 \\
+      & A5 & \textbf{1.61} & \textbf{1.91} & \textbf{1.76} & \textbf{1.000} & \textbf{0.991} & \textbf{0.996} & \textbf{0.956} \\
+    \midrule
+    \multirow{9}{*}{\makecell{B\\强逆光}}
+      & B1 & \multicolumn{7}{c}{未得到表面} \\
+      & B2 & 72.97 & 76.38 & 74.68 & 0.002 & 0.003 & 0.002 & 0.001 \\
+      & B3 & 7.68 & 24.64 & 16.16 & 0.656 & 0.642 & 0.649 & 0.481 \\
+      & B4 & 5.04 & 81.29 & 43.16 & 0.812 & 0.242 & 0.373 & 0.196 \\
+      & B5 & 2.49 & 71.75 & 37.12 & \textbf{1.000} & 0.529 & 0.692 & 0.602 \\
+      & B6 & 4.72 & 2.02 & 3.37 & 0.874 & 0.987 & 0.927 & 0.886 \\
+      & B7 & \textbf{2.19} & 1.95 & \textbf{2.07} & 0.944 & 0.984 & \textbf{0.964} & \textbf{0.919} \\
+      & B8 & 3.75 & 1.90 & 2.83 & 0.905 & \textbf{0.990} & 0.946 & 0.904 \\
+      & B9 & 8.75 & \textbf{1.82} & 5.28 & 0.803 & 0.988 & 0.886 & 0.853 \\
+    \bottomrule
+  \end{tabular}
+  \begin{tablenotes}\footnotesize
+    \item Acc：预测表面到真值表面的平均距离；Comp：真值表面到预测表面的平均距离；CD $=(\mathrm{Acc}+\mathrm{Comp})/2$。
+    \item P、R 为阈值 7.8\,cm 下的精确率与召回率。每组实验只运行一次，网格提取分辨率 $512^3$（A3 为 $256^3$）。
+  \end{tablenotes}
+  \end{threeparttable}
+\end{table}

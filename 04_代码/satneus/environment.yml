@@ -1,0 +1,17 @@
+name: satneus
+channels:
+  - conda-forge
+dependencies:
+  - python=3.10
+  - pip
+  - pip:
+      - --extra-index-url https://download.pytorch.org/whl/cu128
+      - torch
+      - numpy
+      - opencv-python
+      - trimesh
+      - scikit-image
+      - scipy
+      - pyyaml
+      - tqdm
+      - tensorboard

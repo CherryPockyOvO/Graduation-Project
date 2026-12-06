@@ -29,3 +29,18 @@ Thumbs.db
 ~$*.docx
 .vscode/
 .idea/
+
+# Training outputs (kept locally)
+04_代码/**/exp/
+04_代码/**/data/*/
+
+# LaTeX build files
+*.aux
+*.bbl
+*.blg
+*.log
+*.out
+*.toc
+*.synctex.gz
+*.bcf
+*.run.xml
